@@ -6,12 +6,12 @@ on:
       kpm_support:
         description: 'Enable SukiSU KPM patch'
         required: true
-        default: true
+        default: false
         type: boolean
-      kernel_branch:
-        description: 'Upstream kernel branch (tejas101k/android_kernel_xiaomi_sm6125)'
+      kernel_ref:
+        description: 'Upstream kernel commit or branch (tejas101k/android_kernel_xiaomi_sm6125)'
         required: true
-        default: 'kmain'
+        default: '44758a7220f29c0b73009a8a45b0d86e335970d3'
         type: string
 
 jobs:
@@ -38,8 +38,10 @@ jobs:
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/kernel_workspace"
-          git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
-            https://github.com/tejas101k/android_kernel_xiaomi_sm6125.git kernel
+          git init kernel
+          git -C kernel remote add origin https://github.com/tejas101k/android_kernel_xiaomi_sm6125.git
+          git -C kernel fetch --depth=1 origin "${{ inputs.kernel_ref }}"
+          git -C kernel checkout FETCH_HEAD
           git clone --depth=1 \
             https://gitlab.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-r547379.git clang
 
@@ -77,13 +79,20 @@ jobs:
             --enable CONFIG_KSU \
             --disable CONFIG_KSU_SUSFS \
             --enable CONFIG_OVERLAY_FS \
-            --disable CONFIG_CC_STACKPROTECTOR_STRONG
+            --enable CONFIG_CC_STACKPROTECTOR_STRONG \
+            --enable CONFIG_LTO_NONE \
+            --disable CONFIG_LTO_CLANG \
+            --disable CONFIG_THINLTO \
+            --disable CONFIG_SHADOW_CALL_STACK \
+            --enable CONFIG_ROP_PROTECTION_NONE
           if [[ "${{ inputs.kpm_support }}" == "true" ]]; then
             ./scripts/config --file out/.config \
               --enable CONFIG_KPM \
               --enable CONFIG_DEBUG_KERNEL \
               --enable CONFIG_KALLSYMS \
               --enable CONFIG_KALLSYMS_ALL
+          else
+            ./scripts/config --file out/.config --disable CONFIG_KPM
           fi
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
           make -j"$(nproc --all)" O=out ARCH=arm64 \
