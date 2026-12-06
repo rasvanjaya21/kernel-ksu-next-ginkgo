@@ -3,4 +3,5 @@ out/
 *.zip
 kernel_workspace/
 backups/
+kernels/
 .DS_Store
