@@ -1,0 +1,135 @@
+name: Build SukiSU (ginkgo A16)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kpm_support:
+        description: 'Enable SukiSU KPM patch'
+        required: true
+        default: true
+        type: boolean
+      kernel_branch:
+        description: 'Upstream kernel branch (tejas101k/android_kernel_xiaomi_sm6125)'
+        required: true
+        default: 'kmain'
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "BUILD_TIME=$(TZ=Asia/Jakarta date '+%Y%m%d%H%M')" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex git lld libssl-dev \
+            python3 zip unzip cpio tar xz-utils zstd libelf-dev libdw-dev \
+            device-tree-compiler gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+          mkdir -p "$GITHUB_WORKSPACE/kernel_workspace"
+
+      - name: Clone kernel source & AOSP Clang
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+          git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
+            https://github.com/tejas101k/android_kernel_xiaomi_sm6125.git kernel
+          git clone --depth=1 \
+            https://gitlab.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-r547379.git clang
+
+      - name: Setup SukiSU-Nova & apply manual hooks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace/kernel"
+          curl -LSs https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/builtin/kernel/setup.sh | bash -s builtin
+          if [[ -f "drivers/kernelsu/kernel_includes.h" ]]; then
+            sed -i 's|^#include <linux/static_call.h>$|#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n#include <linux/static_call.h>\n#endif|' drivers/kernelsu/kernel_includes.h
+          fi
+          if [[ -f "drivers/kernelsu/extension/kpm/kpm.c" ]]; then
+            sed -i 's/\baccess_ok(/ksu_access_ok(/g' drivers/kernelsu/extension/kpm/kpm.c
+          fi
+          if [[ -f "drivers/kernelsu/kernel_compat.h" ]]; then
+            sed -i '/^#define __KSU_H_KERNEL_COMPAT/a #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 18, 0)\n#ifndef kvcalloc\n#define kvcalloc(n, elem, flags) kvmalloc_array(n, elem, (flags) | __GFP_ZERO)\n#endif\n#endif' drivers/kernelsu/kernel_compat.h
+          fi
+          python3 "$GITHUB_WORKSPACE/scripts/apply_ksu_hooks.py" "$GITHUB_WORKSPACE/kernel_workspace/kernel"
+
+      - name: Configure & build kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace/kernel"
+          export PATH="$GITHUB_WORKSPACE/kernel_workspace/clang/bin:$PATH"
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            vendor/trinket-perf_defconfig \
+            vendor/xiaomi-trinket.config \
+            vendor/ginkgo.config
+          ./scripts/config --file out/.config \
+            --enable CONFIG_KSU \
+            --disable CONFIG_KSU_SUSFS \
+            --enable CONFIG_OVERLAY_FS \
+            --disable CONFIG_CC_STACKPROTECTOR_STRONG
+          if [[ "${{ inputs.kpm_support }}" == "true" ]]; then
+            ./scripts/config --file out/.config \
+              --enable CONFIG_KPM \
+              --enable CONFIG_DEBUG_KERNEL \
+              --enable CONFIG_KALLSYMS \
+              --enable CONFIG_KALLSYMS_ALL
+          fi
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          make -j"$(nproc --all)" O=out ARCH=arm64 \
+            LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            Image.gz || {
+            echo "=== BUILD FAILED, RETRYING WITH V=1 ==="
+            make -j1 V=1 O=out ARCH=arm64 \
+              LLVM=1 LLVM_IAS=1 \
+              CROSS_COMPILE=aarch64-linux-gnu- \
+              CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+              CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+              Image.gz
+            exit 1
+          }
+
+      - name: Patch SukiSU Ultra KPM
+        if: inputs.kpm_support == true
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_BOOT="$GITHUB_WORKSPACE/kernel_workspace/kernel/out/arch/arm64/boot"
+          mkdir -p "$GITHUB_WORKSPACE/kernel_workspace/kpm"
+          cd "$GITHUB_WORKSPACE/kernel_workspace/kpm"
+          wget -nv https://github.com/SukiSU-Ultra/SukiSU_KernelPatch_patch/releases/download/0.12.0/patch_linux
+          cp "$OUT_BOOT/Image" .
+          chmod +x patch_linux
+          if ./patch_linux && [[ -f oImage ]]; then
+            gzip -9 -c oImage > "$OUT_BOOT/Image.gz"
+          else
+            echo "WARN: patch_linux failed, keeping unpatched Image.gz"
+          fi
+
+      - name: Package AnyKernel3 zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          cp "$GITHUB_WORKSPACE/anykernel/anykernel.sh" AnyKernel3/anykernel.sh
+          cp kernel/out/arch/arm64/boot/Image.gz AnyKernel3/Image.gz
+          rm -rf AnyKernel3/.git* AnyKernel3/README.md
+          mkdir -p out_zip
+          (cd AnyKernel3 && zip -r9 "../out_zip/SukiSU-A16-ginkgo-${BUILD_TIME}.zip" .)
+
+      - name: Upload AnyKernel3 zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: SukiSU-A16-ginkgo-${{ env.BUILD_TIME }}
+          path: kernel_workspace/out_zip/*.zip

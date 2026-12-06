@@ -1,0 +1,97 @@
+name: Build KernelSU-Next (ginkgo A16)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: 'Upstream kernel branch (tejas101k/android_kernel_xiaomi_sm6125)'
+        required: true
+        default: 'kmain'
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "BUILD_TIME=$(TZ=Asia/Jakarta date '+%Y%m%d%H%M')" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex git lld libssl-dev \
+            python3 zip unzip cpio tar xz-utils zstd libelf-dev libdw-dev \
+            device-tree-compiler gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+          mkdir -p "$GITHUB_WORKSPACE/kernel_workspace"
+
+      - name: Clone kernel source & AOSP Clang
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+          git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
+            https://github.com/tejas101k/android_kernel_xiaomi_sm6125.git kernel
+          git clone --depth=1 \
+            https://gitlab.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-r547379.git clang
+
+      - name: Setup KernelSU-Next & apply manual hooks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace/kernel"
+          curl -LSs https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/legacy/kernel/setup.sh | bash -s legacy
+          python3 "$GITHUB_WORKSPACE/scripts/apply_ksu_hooks.py" "$GITHUB_WORKSPACE/kernel_workspace/kernel"
+
+      - name: Configure & build kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace/kernel"
+          export PATH="$GITHUB_WORKSPACE/kernel_workspace/clang/bin:$PATH"
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            vendor/trinket-perf_defconfig \
+            vendor/xiaomi-trinket.config \
+            vendor/ginkgo.config
+          ./scripts/config --file out/.config \
+            --enable CONFIG_KSU \
+            --enable CONFIG_KSU_MANUAL_HOOK \
+            --enable CONFIG_OVERLAY_FS \
+            --disable CONFIG_CC_STACKPROTECTOR_STRONG
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          make -j"$(nproc --all)" O=out ARCH=arm64 \
+            LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            Image.gz || {
+            echo "=== BUILD FAILED, RETRYING WITH V=1 ==="
+            make -j1 V=1 O=out ARCH=arm64 \
+              LLVM=1 LLVM_IAS=1 \
+              CROSS_COMPILE=aarch64-linux-gnu- \
+              CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+              CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+              Image.gz
+            exit 1
+          }
+
+      - name: Package AnyKernel3 zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          cp "$GITHUB_WORKSPACE/anykernel/anykernel.sh" AnyKernel3/anykernel.sh
+          cp kernel/out/arch/arm64/boot/Image.gz AnyKernel3/Image.gz
+          rm -rf AnyKernel3/.git* AnyKernel3/README.md
+          mkdir -p out_zip
+          (cd AnyKernel3 && zip -r9 "../out_zip/KSUN-A16-ginkgo-${BUILD_TIME}.zip" .)
+
+      - name: Upload AnyKernel3 zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: KSUN-A16-ginkgo-${{ env.BUILD_TIME }}
+          path: kernel_workspace/out_zip/*.zip
