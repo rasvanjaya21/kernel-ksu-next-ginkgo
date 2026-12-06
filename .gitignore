@@ -2,4 +2,5 @@ out/
 *.img
 *.zip
 kernel_workspace/
+backups/
 .DS_Store
